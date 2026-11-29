@@ -108,7 +108,10 @@ cd /
 '''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-            self.assertEqual(2, result.stdout.splitlines().count("nexo-dns v4.5"))
+            expected_version = subprocess.check_output(
+                ["bash", str(SCRIPT), "--version"], cwd=ROOT, text=True,
+            ).strip()
+            self.assertEqual(2, result.stdout.splitlines().count(expected_version))
             self.assertEqual("menu", os.readlink(Path(directory) / "menú"))
 
     def test_menu_installation_preserves_an_unrelated_command(self):
