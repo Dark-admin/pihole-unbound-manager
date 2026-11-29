@@ -3526,7 +3526,9 @@ fw_primary_v4() {
 # nft imprime `ip saddr 10.0.0.0/8 accept` si hay un solo elemento y
 # `ip saddr { ... }` si hay varios, a veces partido en varias líneas.
 fw_rules_v4() {
-  nft list table inet nexo_dns 2>/dev/null | awk '
+  local table
+  table=$(nft list table inet nexo_dns 2>/dev/null) || return 1
+  awk '
     /ip saddr/ { inside = 1 }
     inside {
       line = $0
@@ -3537,19 +3539,27 @@ fw_rules_v4() {
       for (i = 1; i <= n; i++)
         if (parts[i] ~ /^[0-9.]+[\/][0-9]+$/) print parts[i]
       if ($0 ~ /accept/) inside = 0
-    }'
+    }' <<<"$table"
 }
 
 # 0 = sin deriva · 1 = deriva (imprime el motivo) · 2 = no se pudo comprobar.
 fw_trust_drift() {
-  local rules connected net primary stale="" missing=""
-  rules=$(fw_rules_v4)
-  [[ -n "$rules" ]] || return 2
+  local rules connected explicit="" net primary stale="" missing=""
+  rules=$(fw_rules_v4) || return 2
   connected=$(fw_connected_v4 | cut -f1)
+  if [[ -f "$FW_TRUST_CONF" ]]; then
+    explicit=$(
+      fw_trusted_networks >/dev/null || exit 1
+      for net in ${FW_V4//,/ }; do printf '%s\n' "$net"; done
+    ) || return 2
+  fi
   primary=$(fw_primary_v4) || primary=""
   while read -r net; do
     [[ -n "$net" ]] || continue
-    grep -Fxq -- "$net" <<<"$connected" || stale="${stale:+$stale, }$net"
+    if ! grep -Fxq -- "$net" <<<"$connected" &&
+       ! grep -Fxq -- "$net" <<<"$explicit"; then
+      stale="${stale:+$stale, }$net"
+    fi
   done <<<"$rules"
   if [[ -n "$primary" ]] && ! grep -Fxq -- "$primary" <<<"$rules"; then missing="$primary"; fi
   [[ -n "$stale$missing" ]] || return 0

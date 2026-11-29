@@ -74,6 +74,32 @@ out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "0|")
 
+    def test_trust_drift_respects_explicit_routed_networks(self):
+        result = self.shell('''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+printf 'IPV4=192.168.1.0/24, 10.9.0.0/16\\n' > "$FW_TRUST_CONF"
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tip saddr { 192.168.1.0/24, 10.9.0.0/16 } accept\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\\n'; }
+LISTEN_IP=192.168.1.10
+out=$(fw_trust_drift); printf '%s|%s\\n' "$?" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0|")
+
+    def test_trust_drift_detects_missing_lan_when_rules_are_empty(self):
+        result = self.shell('''
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tiifname "lo" accept\\n\\t\\ttcp dport { 53, 80 } drop\\n\\t}\\n}\\n'; }
+ip() { printf '192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10\\n'; }
+LISTEN_IP=192.168.1.10
+out=$(fw_trust_drift); rc=$?
+printf '%s|%s\\n' "$rc" "$out"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rc, message = result.stdout.strip().split("|", 1)
+        self.assertEqual(rc, "1")
+        self.assertIn("192.168.1.0/24", message)
+
     def test_trust_drift_parses_single_element_without_braces(self):
         """nft quita las llaves cuando el conjunto tiene un solo elemento."""
         result = self.shell('''
