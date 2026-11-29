@@ -428,20 +428,33 @@ El estado de la zona no sustituye las pruebas de resolución y DNSSEC de
 ```bash
 bash nexo-dns.sh bench --json
 bash nexo-dns.sh bench --json --layer filter --server 192.168.1.53 --filter-port 53
-bash nexo-dns.sh bench --json --layer unbound --unbound-port 5335 --names corpus.txt --samples 3
+bash nexo-dns.sh bench --json --microseconds --layer unbound --unbound-port 5335 --names corpus.txt --samples 3
 ```
 
 Para medir desde otro equipo de tu LAN, sustituye la IP del ejemplo por la de
 tu filtro. El corpus admite hasta 50 pares `dominio tipo` con `A`, `AAAA`,
-`HTTPS` o `SVCB`, uno por línea. `first_pass` usa la caché existente y `repeat`
-repite el corpus. El comando informa p50, p95, p99, fallos y muestras omitidas
-por tiempo. Cada fase está acotada y deja la caché en servicio. Para medir en
+`HTTPS` o `SVCB`, uno por línea, incluso con finales de línea de Windows.
+Admite nombres de servicio como `_dns.resolver.arpa. SVCB`.
+`first_pass` usa la caché existente y `repeat` repite el corpus. El comando
+informa p50, p95, p99, respuestas cronometradas, fallos y muestras omitidas.
+`--microseconds` requiere un `dig` que admita `-u`. En JSON usa
+`p50_us`, `p95_us` y `p99_us`. Sin la opción, conserva los campos en milisegundos.
+`ede_stale` cuenta las respuestas que el servidor marcó como vencidas con EDE
+3 o 19. Un cero solo significa que no se observó esa marca.
+
+Cada fase está acotada y deja la caché en servicio. Para medir en
 frío, usa instancias nuevas en un entorno de pruebas. Compara cada capa por
 separado para evitar que una caliente a la otra.
 
 En laboratorio, `sudo bash nexo-dns.sh optimize --referral standard` deja que
 Unbound use el comportamiento estándar de referrals, con DNSSEC activo.
-`--referral extra` recupera el endurecimiento adicional de 4.4. `--min-ttl 0`
+`--referral extra` recupera el endurecimiento adicional de 4.4, que el manual
+de Unbound marca como experimental. Medido en una Pi 3B con DNSSEC, 40 dominios
+fríos y `extended-statistics`: `extra` envió 1.727 consultas salientes frente a
+275 del estándar (6,3×) y subió la mediana de 171 a 214 ms, sin mejora de
+latencia. Por eso **el perfil estándar es el valor por defecto de una
+instalación nueva**; una configuración que ya diga `yes` lo conserva salvo que
+pidas `--referral standard`. `--min-ttl 0`
 respeta los TTL cortos del autoritativo; `--min-ttl 120` restaura el suelo de
 4.4. Son controles para comparar perfiles, con un cambio por ensayo. Comprueba
 los errores, la frescura y p95 antes de aplicar el perfil a la red. [Manual de Unbound](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#unbound-conf-harden-referral-path)

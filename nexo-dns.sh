@@ -605,6 +605,9 @@ dig_short() { dig +short "$@" 2>/dev/null | grep -v '^;;' | head -1; }
 
 valid_dns_name() {
   local name=${1%.} label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+  if [[ "${2:-}" == SVCB || "${2:-}" == HTTPS ]]; then
+    label="($label|_[A-Za-z0-9]([A-Za-z0-9-]{0,60}[A-Za-z0-9])?)"
+  fi
   [[ ${#name} -le 253 && "$name" =~ ^$label(\.$label)+$ ]]
 }
 
@@ -988,6 +991,46 @@ agh_get() {   # $1 bloque · $2 clave
     }
   ' "$AGH_YAML"
 }
+
+# AdGuard escribe los escalares de texto entre comillas («0.0.0.0:3000») y
+# `agh_set` también. Leerlas sin normalizar deja el valor con la comilla final,
+# que no es un puerto: el lector lo descarta en silencio y el firewall deja de
+# cubrir el panel. Se quita una sola capa de comillas, nunca más.
+agh_scalar() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if (( ${#value} >= 2 )); then
+    case "$value" in
+      \"*\") value="${value:1:${#value}-2}" ;;
+      \'*\') value="${value:1:${#value}-2}" ;;
+    esac
+    # Se recorta también por dentro: para un puerto, «"  3000  "» es 3000.
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  printf '%s' "$value"
+}
+
+# Puerto efectivo de una clave de AdGuard: acepta 3000, «:3000»,
+# «0.0.0.0:3000» y «[::]:3000», con o sin comillas. Falla si no es un puerto
+# válido para que quien llama decida entre detenerse o usar un respaldo.
+agh_port() {   # $1 bloque · $2 clave
+  local raw port
+  raw=$(agh_get "$1" "$2") || return 1
+  raw=$(agh_scalar "$raw")
+  if [[ "$raw" == *"]"* ]]; then
+    port=${raw##*]}
+  elif [[ "$raw" == *:* ]]; then
+    port=${raw##*:}
+  else
+    port=$raw
+  fi
+  port=${port#:}
+  valid_port "$port" || return 1
+  printf '%s' "$((10#$port))"
+}
+
 agh_block_list() {   # igual que agh_get pero para claves lista, una por línea
   [[ -f "$AGH_YAML" ]] || return 1
   awk -v blk="$1" -v key="$2" '
@@ -1096,9 +1139,10 @@ load_conf() {
   # configuración y las dos docenas de sitios que ya lo usan.
   if [[ "$ENGINE" == adguard ]] && (( AGH_PRESENT )); then
     local ap aw
-    ap=$(agh_get dns port);  [[ "$ap" =~ ^[0-9]+$ ]] && PIHOLE_PORT="$ap"
-    # http.address es "0.0.0.0:3000": el puerto va tras los dos puntos.
-    aw=$(agh_get http address | grep -oE '[0-9]+$'); [[ "$aw" =~ ^[0-9]+$ ]] && WEB_PORT="$aw"
+    ap=$(agh_port dns port) && PIHOLE_PORT="$ap"
+    # http.address es "0.0.0.0:3000": el puerto va tras los dos puntos, y la
+    # comilla final se descarta en agh_port.
+    aw=$(agh_port http address) && WEB_PORT="$aw"
   elif [[ $PH_MAJOR -ge 6 ]]; then
     local q w
     q=$(ph_get dns.port);        [[ "$q" =~ ^[0-9]+$ ]] && PIHOLE_PORT="$q"
@@ -1228,7 +1272,11 @@ write_unbound_conf() {
   if [[ -r "$UNBOUND_CONF" ]]; then
     referral=$(awk '$1=="harden-referral-path:" && $2 ~ /^(yes|no)$/ {value=$2} END {print value}' "$UNBOUND_CONF")
   fi
-  referral=${OPT_REFERRAL:-${referral:-yes}}
+  # Perfil por defecto: estándar. Medido en una Pi 3B con DNSSEC y 40 dominios
+  # fríos, `extra` envió 1.727 consultas salientes frente a 275 (6,3×) y subió
+  # la mediana de 171 a 214 ms, sin mejora de latencia. Se conserva el valor
+  # que ya tenga la configuración: una instalación existente no cambia sola.
+  referral=${OPT_REFERRAL:-${referral:-no}}
   min_ttl=${OPT_MIN_TTL:-$(unbound_min_ttl)}
   hints=$(find_root_hints)
   if [[ -n "$hints" ]]; then
@@ -1276,8 +1324,8 @@ server:
     harden-glue: yes
     harden-dnssec-stripped: yes
     harden-below-nxdomain: yes
-    # Perfil extra: consultas de infraestructura adicionales. El estándar
-    # mantiene DNSSEC con validator e iterator y evita esas consultas extra.
+    # Perfil de referrals. El estándar mantiene DNSSEC con validator e
+    # iterator; el extra añade consultas de infraestructura y es experimental.
     harden-referral-path: $referral
     harden-algo-downgrade: no
     unwanted-reply-threshold: 10000000
@@ -1795,13 +1843,18 @@ dns_finish_firewall() {
 
 dns_prepare_engine_firewall() {
   (( txn_fw )) || return 0
-  local target="$1" ENGINE="$ENGINE" FW_PENDING_TCP FW_PENDING_UDP
-  engine_fw_ports || return 1
-  FW_PENDING_TCP="$FW_TCP"; FW_PENDING_UDP="$FW_UDP"
+  local target="$1" ENGINE="$ENGINE" FW_PENDING_TCP="" FW_PENDING_UDP=""
   if [[ "$target" == adguard && ! -f "$AGH_YAML" ]]; then
-    FW_PENDING_TCP="$FW_PENDING_TCP,3000,80,443,8080,8443"
+    # Asistente todavía sin configurar: no existe http.address que leer. Se
+    # cubren el 3000 y los puertos habituales hasta que termine.
+    FW_PENDING_TCP="3000,80,443,8080,8443"
   else
+    # Los puertos deben calcularse con el motor DESTINO. Con el anterior, un
+    # cambio Pi-hole → AdGuard preparaba el firewall del que se va y dejaba el
+    # panel del nuevo sin cubrir hasta el paso final.
     ENGINE="$target"
+    engine_fw_ports || return 1
+    FW_PENDING_TCP="$FW_TCP"; FW_PENDING_UDP="$FW_UDP"
   fi
   txn_fw_changed=1
   install_firewall_quiet prepare
@@ -1824,17 +1877,18 @@ dns_prepare_resolved() {
 dns_read_engine_web_port() {
   local address
   if [[ "$ENGINE" == adguard ]]; then
-    address=$(agh_get http address) || return 1
-    address=${address//\"/}; address=${address//\'/}
-    address=${address##*:}
-  else
-    address=$(ph_get webserver.port) || return 1
-    address=${address%%,*}
-    address=${address##*:}
-    address=${address//\"/}
-    address=${address#+}
-    address=${address%%[^0-9]*}
+    # Sin http.address legible se conserva WEB_PORT, como antes: el firewall
+    # cubre los puertos habituales y una activación ya aplicada no se rompe.
+    address=$(agh_port http address) || return 0
+    WEB_PORT="$address"
+    return 0
   fi
+  address=$(ph_get webserver.port) || return 1
+  address=${address%%,*}
+  address=${address##*:}
+  address=${address//\"/}
+  address=${address#+}
+  address=${address%%[^0-9]*}
   if valid_port "$address"; then WEB_PORT="$((10#$address))"; fi
 }
 
@@ -2292,7 +2346,7 @@ dns_change_web_port() {
   dns_touch_engine
   if [[ "$ENGINE" == adguard ]]; then
     cur=$(agh_get http address) || return 1
-    cur=${cur//\"/}; cur=${cur//\'/}
+    cur=$(agh_scalar "$cur")
     if [[ "$cur" != *:* ]] || ! valid_port "${cur##*:}"; then
       err "No se pudo leer la dirección HTTP de AdGuard"
       return 1
@@ -3112,24 +3166,28 @@ health_check() {
 # `dig` mide el intercambio DNS. El primer pase refleja la caché que ya
 # existe y las repeticiones permiten observar el comportamiento en caliente.
 bench_phase() {
-  local json=$1 layer=$2 server=$3 port=$4 phase=$5 rounds=$6; shift 6
-  local pair name type answer code ms rc round
-  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0
+  local json=$1 layer=$2 server=$3 port=$4 phase=$5 rounds=$6 units=$7; shift 7
+  local pair name type answer code duration rc round display_unit=msec
+  local total=0 noerror=0 nodata=0 nxdomain=0 servfail=0 timeout=0 other=0 ede_stale=0
   local deadline=$((SECONDS + 60)) skipped=0 p50=null p95=null p99=null
-  local -a times=()
+  local -a times=() query_flags=()
+  if [[ "$units" == us ]]; then display_unit=usec; query_flags=(-u); fi
   for (( round=0; round<rounds; round++ )); do
     for pair; do
       if (( SECONDS >= deadline )); then skipped=$((skipped + 1)); continue; fi
       name=${pair% *}; type=${pair##* }
       total=$((total + 1))
-      if answer=$(dns_query "$server" "$port" "$name" "$type" 2>/dev/null); then
+      if answer=$(dns_query "$server" "$port" "$name" "$type" "${query_flags[@]}" 2>/dev/null); then
+        if grep -Eq '^;{1,2}[[:space:]]+EDE: (3|19)([[:space:]]|$)' <<<"$answer"; then
+          ede_stale=$((ede_stale + 1))
+        fi
         code=$(dns_rcode <<<"$answer")
         case "$code" in
           NOERROR)
             if dns_answer_has_record "$type" <<<"$answer"; then
-              ms=$(awk '/^;; Query time: [0-9]+ msec/ {print $4; exit}' <<<"$answer")
-              if [[ "$ms" =~ ^[0-9]+$ ]]; then
-                times+=("$ms"); noerror=$((noerror + 1))
+              duration=$(awk -v unit="$display_unit" '/^;; Query time: [0-9]+ / && $5==unit {print $4; exit}' <<<"$answer")
+              if [[ "$duration" =~ ^[0-9]+$ ]]; then
+                times+=("$duration"); noerror=$((noerror + 1))
               else other=$((other + 1)); fi
             else nodata=$((nodata + 1)); fi ;;
           NXDOMAIN) nxdomain=$((nxdomain + 1)) ;;
@@ -3148,25 +3206,27 @@ bench_phase() {
       {values[NR]=$1} END {print values[int((NR*50+99)/100)], values[int((NR*95+99)/100)], values[int((NR*99+99)/100)]}')
   fi
   if (( json )); then
-    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"p50_ms":%s,"p95_ms":%s,"p99_ms":%s}' \
-      "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$p50" "$p95" "$p99"
+    printf '{"layer":"%s","server":"%s","port":%s,"phase":"%s","queries":%s,"noerror":%s,"nodata":%s,"nxdomain":%s,"servfail":%s,"timeout":%s,"other":%s,"skipped":%s,"timed_samples":%s,"ede_stale":%s,"p50_%s":%s,"p95_%s":%s,"p99_%s":%s}' \
+      "$layer" "$server" "$port" "$phase" "$total" "$noerror" "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" \
+      "$noerror" "$ede_stale" "$units" "$p50" "$units" "$p95" "$units" "$p99"
   else
-    printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s ms\n' \
-      "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}"
-    printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s\n' \
-      "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped"
+    printf '%s %s:%s · %s · %s/%s útiles · p50/p95/p99 %s/%s/%s %s\n' \
+      "$layer" "$server" "$port" "$phase" "$noerror" "$total" "${p50/null/-}" "${p95/null/-}" "${p99/null/-}" "$units"
+    printf '  NODATA/bloqueo=%s NXDOMAIN=%s SERVFAIL=%s sin respuesta=%s otros=%s omitidas=%s marcadas vencidas por EDE=%s\n' \
+      "$nodata" "$nxdomain" "$servfail" "$timeout" "$other" "$skipped" "$ede_stale"
   fi
   (( noerror > 0 ))
 }
 
 bench_dns() {
-  local json=0 rounds=2 corpus="" selection=both server=127.0.0.1
+  local json=0 rounds=2 corpus="" selection=both server=127.0.0.1 units=ms
   local filter_port=$PIHOLE_PORT unbound_port=$UNBOUND_PORT
-  local name type extra layer phase port samples result failed=0
+  local line name type extra layer phase port samples result failed=0
   local -a pairs=() layers=(filter unbound) results=()
   while (( $# )); do
     case "$1" in
       --json) json=1; shift; continue ;;
+      --microseconds) units=us; shift; continue ;;
       --names) corpus=${2:-} ;;
       --layer) selection=${2:-} ;;
       --samples) rounds=${2:-} ;;
@@ -3187,10 +3247,11 @@ bench_dns() {
   need dig || { err "bench requiere dig (paquete dnsutils)" >&2; return 1; }
   if [[ -n "$corpus" ]]; then
     [[ -f "$corpus" && -r "$corpus" ]] || { err "No se puede leer el corpus" >&2; return 2; }
-    while read -r name type extra || [[ -n "$name" ]]; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      read -r name type extra <<<"${line%$'\r'}"
       [[ -z "$name" || "$name" == '#'* ]] && continue
       type=${type:-A}
-      if ! valid_dns_name "$name" || ! [[ "$type" =~ ^(A|AAAA|HTTPS|SVCB)$ && -z "$extra" ]]; then
+      if ! valid_dns_name "$name" "$type" || ! [[ "$type" =~ ^(A|AAAA|HTTPS|SVCB)$ && -z "$extra" ]]; then
         err "Corpus inválido. Usa un dominio y opcionalmente A, AAAA, HTTPS o SVCB por línea" >&2; return 2
       fi
       pairs+=("$name $type")
@@ -3205,7 +3266,7 @@ bench_dns() {
     if [[ "$layer" == filter ]]; then port=$((10#$filter_port)); else port=$((10#$unbound_port)); fi
     for phase in first_pass repeat; do
       samples=1; [[ "$phase" != repeat ]] || samples=$rounds
-      result=$(bench_phase "$json" "$layer" "$server" "$port" "$phase" "$samples" "${pairs[@]}") || failed=1
+      result=$(bench_phase "$json" "$layer" "$server" "$port" "$phase" "$samples" "$units" "${pairs[@]}") || failed=1
       if (( json )); then results+=("$result"); else printf '%s\n' "$result"; fi
     done
   done
@@ -3422,10 +3483,19 @@ engine_fw_ports() {
     return 1
   fi
   local agh_dns agh_web
-  agh_dns=$(agh_get dns port)
-  agh_web=$(agh_get http address); agh_web=${agh_web##*:}
-  valid_port "$agh_dns" && FW_UDP="$FW_UDP, $agh_dns" && FW_TCP="$FW_TCP, $agh_dns"
-  valid_port "$agh_web" && FW_TCP="$FW_TCP, $agh_web"
+  if agh_dns=$(agh_port dns port); then
+    FW_UDP="$FW_UDP, $agh_dns"; FW_TCP="$FW_TCP, $agh_dns"
+  fi
+  if agh_web=$(agh_port http address); then
+    FW_TCP="$FW_TCP, $agh_web"
+  else
+    # Un AdGuard configurado siempre escribe http.address. Si falta o no se
+    # entiende, WEB_PORT puede ser el valor viejo: se avisa y se cubren los
+    # puertos de panel habituales en vez de aplicar reglas incompletas. No se
+    # aborta: abortar dejaría el firewall entero sin aplicar y todo abierto.
+    warn "No se pudo leer el puerto del panel de AdGuard; se cubren 80, 3000, 8080 y 8443"
+    FW_TCP="$FW_TCP, 80, 3000, 8080, 8443"
+  fi
 
   local tcp="" udp="" https dot q dc p tls_enabled http3
   (( AGH_READY )) || tcp="3000"
