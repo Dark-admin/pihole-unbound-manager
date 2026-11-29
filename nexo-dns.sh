@@ -2000,7 +2000,7 @@ EOF
 # ══════════════════════════════════════════════════════════ INSTALACIÓN ════════
 install_menu_shortcuts() {
   local directory="${1:-/usr/local/bin}" source="${2:-${BASH_SOURCE[0]}}"
-  local target="$directory/menu" alias_path="$directory/menú" staged
+  local target="$directory/menu" alias_path="$directory/menú" staged alias_created=0
   if [[ ! -f "$source" ]]; then
     err "Para instalar el menú, ejecuta nexo-dns.sh desde un archivo local"
     return 1
@@ -2021,15 +2021,28 @@ install_menu_shortcuts() {
   fi
   [[ -d "$directory" ]] || install -d -- "$directory" || return 1
   staged=$(mktemp "$directory/.nexo-menu.XXXXXXXX") || return 1
-  if ! install -m 0755 -- "$source" "$staged" ||
-     ! bash -n "$staged" || ! mv -fT -- "$staged" "$target"; then
+  if ! install -m 0755 -- "$source" "$staged" || ! bash -n "$staged"; then
     rm -f -- "$staged"
     return 1
   fi
   if [[ ! -L "$alias_path" ]]; then
-    ln -s -- menu "$alias_path" || return 1
+    if ! ln -sT -- menu "$alias_path"; then
+      rm -f -- "$staged"
+      return 1
+    fi
+    alias_created=1
   fi
-  ok "Panel disponible con sudo menú o sudo menu"
+  if ! mv -fT -- "$staged" "$target"; then
+    rm -f -- "$staged"
+    if (( alias_created )); then rm -f -- "$alias_path"; fi
+    return 1
+  fi
+  if [[ "$directory" == /usr/local/bin ]] &&
+     { [[ $(type -P menu) != "$target" ]] || [[ $(type -P menú) != "$alias_path" ]]; }; then
+    warn "Abre el panel con sudo /usr/local/bin/menu si otro comando tiene prioridad"
+  else
+    ok "Panel disponible con sudo menú o sudo menu"
+  fi
 }
 
 do_install() {

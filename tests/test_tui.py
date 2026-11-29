@@ -130,6 +130,19 @@ install_menu_shortcuts "$TEST_BIN" nexo-dns.sh
             self.assertEqual("otro programa\n", existing.read_text(encoding="utf-8"))
             self.assertFalse((Path(directory) / "menu").exists())
 
+    def test_menu_installation_leaves_no_partial_copy_if_alias_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, TEST_BIN=directory)
+            result = subprocess.run(
+                ["bash", "-c", r'''
+source <(sed '/^COMMAND=/,$d' nexo-dns.sh)
+ln() { return 1; }
+install_menu_shortcuts "$TEST_BIN" nexo-dns.sh
+'''], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(0, result.returncode, result.stdout)
+            self.assertEqual([], list(Path(directory).iterdir()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,7 @@ El instalador guarda una copia ejecutable en `/usr/local/bin/menu` y crea
 `sudo bash nexo-dns.sh install-menu` desde la copia nueva para crear o
 actualizar los accesos sin reinstalar el DNS. Si alguna de esas rutas ya
 pertenece a otro programa, Nexo avisa y conserva el programa existente.
+Si otro acceso tiene prioridad en tu `PATH`, usa `sudo /usr/local/bin/menu`.
 El ZIP oficial de v4.5 publicado antes de este cambio carece de estos accesos.
 También puedes abrir una copia del script directamente:
 
