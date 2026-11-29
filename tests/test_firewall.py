@@ -124,6 +124,18 @@ fw_rules_v4 | paste -sd, -
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "rc=2")
 
+    def test_trust_drift_without_readable_routes_is_unknown(self):
+        result = self.shell('''
+FW_TRUST_CONF=/nonexistent/nexo-test
+nft() { printf 'table inet nexo_dns {\\n\\tchain input {\\n\\t\\tiifname "lo" accept\\n\\t}\\n}\\n'; }
+ip() { return 1; }
+LISTEN_IP=192.168.1.10
+fw_trust_drift
+echo "rc=$?"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "rc=2")
+
     def test_status_shows_the_reapply_hint_when_trust_drifted(self):
         result = self.shell('''
 fw_active() { return 0; }

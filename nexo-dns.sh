@@ -3505,20 +3505,22 @@ fw_trusted_networks() {
 
 # Redes IPv4 conectadas con su dirección de origen, una por línea: «red<TAB>ip».
 fw_connected_v4() {
-  ip -4 route show scope link 2>/dev/null | awk '
+  local routes
+  routes=$(ip -4 route show scope link 2>/dev/null) || return 1
+  awk '
     $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && $2 == "dev" && $3 != "tailscale0" {
       net = $1; src = ""
       for (i = 4; i <= NF; i++) if ($i == "src") src = $(i + 1)
       print net "\t" src
-    }'
+    }' <<<"$routes"
 }
 
 # Red conectada que contiene la IP de escucha: la LAN principal de la casa.
 fw_primary_v4() {
-  local net src
+  local rows="$1" net src
   while IFS=$'\t' read -r net src; do
     [[ "$src" == "$LISTEN_IP" ]] && { printf '%s' "$net"; return 0; }
-  done < <(fw_connected_v4)
+  done <<<"$rows"
   return 1
 }
 
@@ -3544,16 +3546,17 @@ fw_rules_v4() {
 
 # 0 = sin deriva · 1 = deriva (imprime el motivo) · 2 = no se pudo comprobar.
 fw_trust_drift() {
-  local rules connected explicit="" net primary stale="" missing=""
+  local rules connected_rows connected explicit="" net primary stale="" missing=""
   rules=$(fw_rules_v4) || return 2
-  connected=$(fw_connected_v4 | cut -f1)
+  connected_rows=$(fw_connected_v4) || return 2
+  connected=$(cut -f1 <<<"$connected_rows")
   if [[ -f "$FW_TRUST_CONF" ]]; then
     explicit=$(
       fw_trusted_networks >/dev/null || exit 1
       for net in ${FW_V4//,/ }; do printf '%s\n' "$net"; done
     ) || return 2
   fi
-  primary=$(fw_primary_v4) || primary=""
+  primary=$(fw_primary_v4 "$connected_rows") || primary=""
   while read -r net; do
     [[ -n "$net" ]] || continue
     if ! grep -Fxq -- "$net" <<<"$connected" &&
