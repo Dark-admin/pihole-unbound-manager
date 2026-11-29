@@ -1626,7 +1626,7 @@ dns_transaction() (
   fi
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap 'rc=$?; trap "" INT TERM; (( rc == 0 )) || dns_rollback; exit "$rc"' EXIT
+  trap 'rc=$?; trap "" INT TERM; if (( rc != 0 )); then dns_rollback || :; fi; exit "$rc"' EXIT
   "$action" "$@"
   exit "$?"
 )

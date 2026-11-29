@@ -215,7 +215,13 @@ fail_port_change() {
 }
 change_rc=0
 dns_transaction pihole-FTL fail_port_change || change_rc=$?
-[[ "$change_rc" -eq 3 ]]
-nft list table inet nexo_dns | grep -q '9452'
-[[ $(cat "$PIHOLE_TOML") == 'configuración de prueba' ]]
+if [[ "$change_rc" -ne 3 ]]; then echo "ERROR: código de salida inesperado: $change_rc"; exit 1; fi
+if ! grep -Fq '9452' <<<"$(nft -s list table inet nexo_dns)"; then
+  echo 'ERROR: se retiró la protección de transición'
+  exit 1
+fi
+if [[ $(cat "$PIHOLE_TOML") != 'configuración de prueba' ]]; then
+  echo 'ERROR: se alteró la configuración después de una detención fallida'
+  exit 1
+fi
 echo 'PASS: carga real, HTTPS, Tailscale, idempotencia, rollback, SSH y tablas ajenas'
