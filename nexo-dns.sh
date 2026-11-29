@@ -1479,7 +1479,7 @@ configure_pihole() {
 
 agh_validate_config() {
   "$AGH_BIN" --check-config --no-check-update --no-permcheck \
-    --config "${1:-$AGH_YAML}" --work-dir "$AGH_DIR" >/dev/null 2>&1 || {
+    --config "${1:-$AGH_YAML}" --work-dir "${2:-$AGH_DIR}" >/dev/null 2>&1 || {
     err "AdGuard Home rechazó el YAML"
     return 1
   }
@@ -2759,8 +2759,8 @@ agh_add_filter() {   # $1 copia del YAML · $2 url · $3 nombre
 }
 
 dns_add_adguard_lists() {
-  local target staged snapshot entry url name result
-  local -a added=()
+  local target staged snapshot validation_dir entry url name result
+  local -a added_names=()
   staged="$txn_dir/adguard-lists.yaml"
   dns_touch_service "$AGH_SVC"
   systemctl stop "$AGH_SVC" || return 1
@@ -2773,13 +2773,17 @@ dns_add_adguard_lists() {
     result=0
     agh_add_filter "$staged" "$url" "$name" || result=$?
     case "$result" in
-      0) added+=("$name") ;;
+      0) added_names+=("$name") ;;
       2) info "Ya estaba: $name" ;;
       *) err "No se pudo añadir: $name"; return 1 ;;
     esac
   done
-  if (( ${#added[@]} )); then
-    agh_validate_config "$staged" || return 1
+  if (( ${#added_names[@]} )); then
+    # El validador puede migrar el YAML y tocar archivos de su directorio.
+    validation_dir="$txn_dir/validate-adguard"
+    mkdir -- "$validation_dir" &&
+      cp -p -- "$staged" "$validation_dir/AdGuardHome.yaml" &&
+      agh_validate_config "$validation_dir/AdGuardHome.yaml" "$validation_dir" || return 1
     dns_touch_service "$AGH_SVC" "$AGH_YAML"
     fw_replace_file "$staged" "$target" || return 1
   fi
@@ -2788,9 +2792,9 @@ dns_add_adguard_lists() {
     sleep 3
     dns_verify_engine "$PIHOLE_PORT" || return 1
   fi
-  if (( ${#added[@]} )); then
-    for name in "${added[@]}"; do ok "$name"; done
-    ok "${#added[@]} lista(s) añadidas"
+  if (( ${#added_names[@]} )); then
+    for name in "${added_names[@]}"; do ok "$name"; done
+    ok "${#added_names[@]} lista(s) añadidas"
   else
     info "No había ninguna nueva que añadir"
   fi

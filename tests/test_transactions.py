@@ -461,11 +461,16 @@ printf '\nfilters:\n- enabled: true\n  url: https://example.org/list\n  name: Ex
 LISTAS_RECOMENDADAS=('https://example.org/extra|Extra')
 ask() { echo 1; }
 dns_healthy() { return 0; }
+agh_validate_config() {
+  [[ "$2" != "$AGH_DIR" && "$1" == "$2/AdGuardHome.yaml" ]] || return 1
+  printf '# migración del validador\n' >> "$1"
+}
 manage_lists_adguard
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         config = (self.path / "AdGuardHome.yaml").read_text()
         self.assertEqual(config.count("\n- enabled: true\n"), 2)
+        self.assertNotIn("migración del validador", config)
         self.assertTrue(self.state("AdGuardHome")[0])
 
     def test_adguard_lists_validate_before_replacing_current_yaml(self):
