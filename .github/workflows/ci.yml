@@ -34,6 +34,7 @@ jobs:
         run: |
           expected_version=$(bash nexo-dns.sh --version)
           sudo bash nexo-dns.sh install-menu
+          sudo python3 -c 'import dashboard; assert dashboard.read_nexo_status() is not None'
           cd /tmp
           test "$(sudo menu --version)" = "$expected_version"
           test "$(sudo menú --version)" = "$expected_version"
