@@ -1197,6 +1197,7 @@ backup_now() {
       return 1
     fi
   done
+  touch "$d/.nexo-dns-backup" || return 1
   echo "$d"
 }
 
@@ -1207,24 +1208,21 @@ backup_dirs() {
 }
 
 backup_paths() {
-  local kind="$1" pattern entry dir file
+  local kind="$1" pattern marker entry dir
   case "$kind" in
-    dns) pattern='^[0-9]{8}-[0-9]{6}[.][A-Za-z0-9]{6}$' ;;
-    firewall) pattern='^firewall[.][A-Za-z0-9]{8}$' ;;
+    dns) pattern='^[0-9]{8}-[0-9]{6}[.][A-Za-z0-9]{6}$'; marker=.nexo-dns-backup ;;
+    firewall) pattern='^firewall[.][A-Za-z0-9]{8}$'; marker=complete ;;
     *) return 1 ;;
   esac
   backup_dirs |
     while IFS= read -r -d '' entry; do
       [[ "$entry" =~ $pattern ]] || continue
       dir="$BACKUP_ROOT/$entry"
+      [[ -f "$dir/$marker" && ! -L "$dir/$marker" ]] || continue
       if [[ "$kind" == firewall ]]; then
-        if [[ -f "$dir/complete" && ! -L "$dir/complete" ]]; then printf '%s\n' "$entry"; fi
-      else
-        for file in "$UNBOUND_CONF" "$PIHOLE_TOML" "$AGH_YAML" "$CONF"; do
-          file="$dir/${file##*/}"
-          if [[ -f "$file" && ! -L "$file" ]]; then printf '%s\n' "$entry"; break; fi
-        done
+        [[ -f "$dir/rollback.nft" && ! -L "$dir/rollback.nft" ]] || continue
       fi
+      printf '%s\n' "$entry"
     done
 }
 
@@ -1236,7 +1234,7 @@ backup_prune() {
     if (( retained < 10 )); then
       retained=$((retained+1))
     else
-      rm -rf --one-file-system -- "$BACKUP_ROOT/$entry" || return 1
+      rm -rf --one-file-system -- "${BACKUP_ROOT:?}/${entry:?}" || return 1
     fi
   done <<<"$paths"
 }
@@ -3660,12 +3658,12 @@ dns_restore_engine_backup() {
       ph_get() { printf '%s\n' "$backup_web"; }
     fi
     engine_fw_ports || exit 1
-    printf '%s %s\n' "$FW_TCP" "$FW_UDP"
+    printf '%s\t%s\n' "$FW_TCP" "$FW_UDP"
   ) || { err "No se pudieron validar los puertos de la copia"; return 1; }
   [[ "$np" != "$UNBOUND_PORT" ]] && ! port_taken_by_other "$np" "$svc" ||
     { err "El puerto DNS $np de la copia está ocupado"; return 1; }
   if (( txn_fw )); then
-    read -r FW_PENDING_TCP FW_PENDING_UDP <<<"$pending"
+    IFS=$'\t' read -r FW_PENDING_TCP FW_PENDING_UDP <<<"$pending"
     txn_fw_changed=1
     install_firewall_quiet prepare || return 1
     FW_PENDING_TCP=""; FW_PENDING_UDP=""
@@ -4039,29 +4037,37 @@ fw_primary_v4() {
 fw_rules_v4() { fw_rules_trusted ip "$@"; }
 
 fw_rules_trusted() {
-  local family="$1" table
-  if (( $# == 2 )); then table="$2"
-  else table=$(nft list table inet nexo_dns 2>/dev/null) || return 1; fi
-  awk -v field="$family saddr" '
-    $0 ~ ("(^|[[:space:]])" field "[[:space:]]") { inside = 1 }
-    inside {
-      line = $0
-      sub(".*" field "[[:space:]]*", "", line)
-      sub(/[[:space:]]*accept.*/, "", line)
-      gsub(/[{}]/, " ", line)
-      n = split(line, parts, /[ ,]+/)
-      for (i = 1; i <= n; i++) {
-        if (parts[i] ~ /^[0-9.]+(\/[0-9]+)?$/ && parts[i] ~ /\./)
-          print parts[i] (parts[i] ~ /\// ? "" : "/32")
-        if (parts[i] ~ /^[0-9a-fA-F:]+(\/[0-9]+)?$/ && parts[i] ~ /:/)
-          print parts[i] (parts[i] ~ /\// ? "" : "/128")
-      }
-      if ($0 ~ /accept/) inside = 0
-    }' <<<"$table"
+  local family="$1" rules
+  if (( $# == 2 )); then rules="$2"
+  else rules=$(nft list chain inet nexo_dns input 2>/dev/null) || return 1; fi
+  awk -v family="$family" '
+    BEGIN {
+      field = "^[[:space:]]*" family " saddr[[:space:]]+"
+      address = family == "ip" ? "[0-9]+[.][0-9.]+" : "[0-9a-fA-F]*:[0-9a-fA-F:]*"
+      network = "^" address "(/[0-9]+)?$"
+      prefix = family == "ip" ? "/32" : "/128"
+    }
+    {
+      if ($0 ~ field) {
+        rule = $0
+        sub(field, "", rule)
+      } else if (continued) {
+        rule = rule " " $0
+      } else next
+      continued = (rule ~ /^\{/ && rule !~ /\}/)
+      if (continued || !sub(/[[:space:]]+accept[[:space:]]*$/, "", rule)) next
+      if (rule ~ /^\{.*\}$/) { sub(/^\{/, "", rule); sub(/\}$/, "", rule) }
+      sub(/^[[:space:]]+/, "", rule)
+      sub(/[[:space:]]+$/, "", rule)
+      n = split(rule, parts, /[[:space:],]+/)
+      for (i = 1; i <= n; i++) if (parts[i] !~ network) next
+      for (i = 1; i <= n; i++) print parts[i] (parts[i] ~ /\// ? "" : prefix)
+    }' <<<"$rules"
 }
 
 fw_explicit_trust_drift() {
   local rules_v4="$1" rules_v6
+  need python3 || return 2
   rules_v6=$(fw_rules_trusted ip6 "$2") || return 2
   (
     fw_trusted_networks >/dev/null || exit 2
@@ -4093,11 +4099,11 @@ PY
 
 # 0 = sin deriva · 1 = deriva (imprime el motivo) · 2 = no se pudo comprobar.
 fw_trust_drift() {
-  local table rules connected_rows connected net primary stale="" missing=""
-  table=$(nft list table inet nexo_dns 2>/dev/null) || return 2
-  rules=$(fw_rules_v4 "$table") || return 2
+  local ruleset rules connected_rows connected net primary stale="" missing=""
+  ruleset=$(nft list chain inet nexo_dns input 2>/dev/null) || return 2
+  rules=$(fw_rules_v4 "$ruleset") || return 2
   if [[ -f "$FW_TRUST_CONF" ]]; then
-    fw_explicit_trust_drift "$rules" "$table"
+    fw_explicit_trust_drift "$rules" "$ruleset"
     return $?
   fi
   connected_rows=$(fw_connected_v4) || return 2

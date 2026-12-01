@@ -538,9 +538,10 @@ de Pi-hole necesita Python con el lector TOML `tomllib` (Python 3.11 o
 posterior) o `tomli`. En una VPS, restaurar el motor exige que el cortafuegos de
 Nexo esté activo para proteger los puertos de la copia.
 
-Se conservan las diez copias gestionadas más recientes de DNS y las diez del
-cortafuegos. Los directorios ajenos y los enlaces simbólicos quedan fuera de
-la rotación.
+Se conservan las diez copias DNS más recientes marcadas por Nexo y las diez
+copias completas más recientes del cortafuegos. Las copias DNS anteriores a
+la incorporación de esta marca siguen disponibles para restaurar. Los
+directorios ajenos y los enlaces simbólicos quedan fuera de la rotación.
 
 ## El detector de "¿lo usa alguien?"
 

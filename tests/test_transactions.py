@@ -215,23 +215,61 @@ dns_transaction "$AGH_SVC" dns_restore_engine_backup "$saved"
         self.assertIn("LISTEN_IP=192.0.2.99", (self.path / "nexo-dns.conf").read_text())
         self.assertEqual(self.state("AdGuardHome"), (True, False))
 
+    def test_restore_protects_dns_web_and_encrypted_ports_before_restarting(self):
+        result = self.shell(r'''
+ENGINE=adguard
+IS_VPS=1
+systemctl stop pihole-FTL
+systemctl start "$AGH_SVC"
+printf 'ENGINE=adguard\n' > "$CONF"
+saved=$(backup_now) || exit 1
+sed -i 's/port: 53$/port: 5356/; s/address: 127.0.0.1:80$/address: 127.0.0.1:8181/' "$saved/AdGuardHome.yaml"
+cat >> "$saved/AdGuardHome.yaml" <<'EOF'
+tls:
+  enabled: true
+  port_https: 8443
+  port_dns_over_tls: 853
+  port_dns_over_quic: 8853
+EOF
+fw_active() { return 0; }
+fw_snapshot() { return 0; }
+dns_healthy() { [[ "$1" == 5356 ]]; }
+install_firewall_quiet() {
+  systemctl is-active --quiet "$AGH_SVC" || return 1
+  case "${1:-}" in
+    prepare)
+      [[ "$FW_PENDING_TCP" == 853,5335,5356,8080,8181,8443 &&
+         "$FW_PENDING_UDP" == 5335,5356,8853 ]] || return 1
+      grep -q 'port: 53$' "$AGH_YAML" || return 1
+      echo prepared
+      ;;
+    '') grep -q 'port: 5356$' "$AGH_YAML" ;;
+  esac
+}
+dns_transaction "$AGH_SVC" dns_restore_engine_backup "$saved"
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("prepared", result.stdout)
+
     def test_backup_retention_keeps_only_managed_directories_in_its_group(self):
         result = self.shell(r'''
 mkdir -p "$BACKUP_ROOT/manual" "$BACKUP_ROOT/firewall.oldtest"
 for i in $(seq 10 22); do
   mkdir "$BACKUP_ROOT/20200101-0101$i.abcDEF"
   cp "$UNBOUND_CONF" "$BACKUP_ROOT/20200101-0101$i.abcDEF/"
+  touch "$BACKUP_ROOT/20200101-0101$i.abcDEF/.nexo-dns-backup"
   touch -d "2020-01-01 01:01:$i" "$BACKUP_ROOT/20200101-0101$i.abcDEF"
 done
-mkdir "$BACKUP_ROOT/19990101-010100.abcDEF"
+mkdir "$BACKUP_ROOT/20200101-010101.abcDEF"
+cp "$UNBOUND_CONF" "$BACKUP_ROOT/20200101-010101.abcDEF/"
 ln -s "$BACKUP_ROOT/manual" "$BACKUP_ROOT/20200101-010100.abcDEF"
 dns_transaction unbound true || exit 1
 [[ -L "$BACKUP_ROOT/20200101-010100.abcDEF" &&
-   -d "$BACKUP_ROOT/19990101-010100.abcDEF" &&
+   -d "$BACKUP_ROOT/20200101-010101.abcDEF" &&
    -d "$BACKUP_ROOT/firewall.oldtest" && -d "$BACKUP_ROOT/manual" &&
    ! -e "$BACKUP_ROOT/20200101-010110.abcDEF" &&
    -d "$BACKUP_ROOT/20200101-010122.abcDEF" ]] || exit 2
-find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '20*' | wc -l
+find "$BACKUP_ROOT" -name '.nexo-dns-backup' -type f | wc -l
 ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.splitlines()[-1], "10")

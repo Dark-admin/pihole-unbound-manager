@@ -131,6 +131,21 @@ printf '%s\n' "$LISTEN_IP|$WEB_PORT|$ENGINE"
 ''')
         self.assertEqual(result.stdout.strip(), "192.0.2.10|8181|adguard")
 
+    def test_explicit_trust_does_not_count_drops_or_conditional_allows(self):
+        result = self.shell(r'''
+FW_TRUST_CONF=$(mktemp)
+trap 'rm -f -- "$FW_TRUST_CONF"' EXIT
+printf 'IPV4=10.9.0.0/16\nIPV6=fd42::/64\n' > "$FW_TRUST_CONF"
+nft() {
+  [[ "$*" == "list chain inet nexo_dns input" ]] || return 1
+  printf 'ip saddr 10.9.0.0/16 drop\nip6 saddr fd42::/64 tcp dport 53 accept\n'
+}
+fw_trust_drift
+''')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("10.9.0.0/16", result.stdout)
+        self.assertIn("fd42::/64", result.stdout)
+
     def test_trust_drift_parses_single_element_without_braces(self):
         """nft quita las llaves cuando el conjunto tiene un solo elemento."""
         result = self.shell('''
